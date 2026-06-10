@@ -365,11 +365,11 @@ Each anomaly detector gets a test file with:
 Build strictly in this order. Do not jump ahead.
 
 ### Phase 1 — Foundation (Weeks 1–2)
-- [ ] Docker Compose with PostgreSQL + PostGIS + TimescaleDB + Redis
-- [ ] Alembic migrations for all tables
+- [x] Docker Compose with PostgreSQL + PostGIS + TimescaleDB + Redis
+- [x] Alembic migrations for all tables
 - [ ] `seed_ports.py` script to load major world ports
 - [ ] AIS consumer connecting to aisstream.io
-- [ ] Message parser with validation
+- [x] Message parser with validation
 - [ ] Batch writer to TimescaleDB + PostgreSQL
 - [ ] `/health` endpoint
 - [ ] Basic logging throughout
