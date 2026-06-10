@@ -1,0 +1,26 @@
+# env — never commit secrets
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Docker volumes (if accidentally created locally)
+postgres_data/
+
+# IDEs
+.idea/
+.vscode/
+*.swp
