@@ -16,7 +16,6 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     op.execute("CREATE EXTENSION IF NOT EXISTS postgis")
-    op.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
 
     op.execute("""
         CREATE TABLE IF NOT EXISTS vessels (
@@ -58,8 +57,9 @@ def upgrade() -> None:
 
     op.execute("""
         CREATE TABLE IF NOT EXISTS positions (
+            id         BIGSERIAL PRIMARY KEY,
             time       TIMESTAMPTZ NOT NULL,
-            mmsi       VARCHAR(9) NOT NULL,
+            mmsi       VARCHAR(9) NOT NULL REFERENCES vessels(mmsi),
             lat        DOUBLE PRECISION NOT NULL,
             lon        DOUBLE PRECISION NOT NULL,
             speed      FLOAT,
@@ -70,7 +70,6 @@ def upgrade() -> None:
         )
     """)
 
-    op.execute("SELECT create_hypertable('positions', 'time', if_not_exists => TRUE)")
     op.execute("CREATE INDEX IF NOT EXISTS positions_mmsi_time_idx ON positions (mmsi, time DESC)")
 
 

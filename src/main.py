@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -6,6 +7,7 @@ from fastapi import FastAPI
 
 from src.config import settings
 from src.database import close_connections, get_pg_pool, get_redis
+from src.detection import engine as detection_engine
 
 logging.basicConfig(
     level=settings.log_level,
@@ -18,10 +20,13 @@ _start_time = time.time()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await get_pg_pool()
+    pool = await get_pg_pool()
     await get_redis()
+    detection_task = asyncio.create_task(detection_engine.run(pool))
     logger.info("HarborWatch API started")
     yield
+    detection_task.cancel()
+    await asyncio.gather(detection_task, return_exceptions=True)
     await close_connections()
     logger.info("HarborWatch API shutdown")
 

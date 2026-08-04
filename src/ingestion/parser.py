@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Union
 
+from src.utils.mid import mmsi_to_flag
+
 
 class AISValidationError(ValueError):
     pass
@@ -99,7 +101,7 @@ def _parse_ship_static(raw: dict, mmsi: str) -> VesselInfo:
         mmsi=mmsi,
         name=sd.get("Name"),
         vessel_type=sd.get("Type"),
-        flag=sd.get("CountryCode"),
+        flag=sd.get("CountryCode") or mmsi_to_flag(mmsi),
         length=float(length) if length else None,
         width=float(width) if width else None,
         imo=imo,

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -6,6 +8,7 @@ import asyncpg
 
 from src.config import settings
 from src.ingestion.parser import PositionRecord, VesselInfo
+from src.utils.mid import mmsi_to_flag
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +48,26 @@ class BatchWriter:
             return
 
         async with self._pool.acquire() as conn:
-            if positions:
-                await self._write_positions(conn, positions)
             if vessels:
                 await self._write_vessels(conn, vessels)
+            if positions:
+                await self._ensure_vessel_stubs(conn, positions)
+                await self._write_positions(conn, positions)
+
+    async def _ensure_vessel_stubs(self, conn: asyncpg.Connection, records: list[PositionRecord]) -> None:
+        mmsis = list({r.mmsi for r in records})
+        rows = [(m, mmsi_to_flag(m)) for m in mmsis]
+        try:
+            await conn.executemany(
+                """
+                INSERT INTO vessels (mmsi, flag) VALUES ($1, $2)
+                ON CONFLICT (mmsi) DO UPDATE SET
+                    flag = COALESCE(vessels.flag, EXCLUDED.flag)
+                """,
+                rows,
+            )
+        except Exception:
+            logger.exception("Failed to upsert vessel stubs")
 
     async def _write_positions(self, conn: asyncpg.Connection, records: list[PositionRecord]) -> None:
         rows = [

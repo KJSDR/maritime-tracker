@@ -2,11 +2,43 @@
 
 ## Project Overview
 
-A production-grade backend system that ingests live AIS (Automatic Identification System) data via WebSocket, processes real-time vessel telemetry from ships worldwide, stores it efficiently for geospatial and time-series queries, and exposes a clean REST + WebSocket API with anomaly detection and alerting.
+A backend system that ingests live AIS (Automatic Identification System) data via WebSocket, processes real-time vessel telemetry from ships worldwide, stores it for geospatial and time-range queries, and exposes a REST + WebSocket API with anomaly detection.
 
 **What is AIS?** Ships are legally required to broadcast their position, speed, heading, and identity. This data is publicly available in real time. HarborWatch turns that raw stream into a queryable, intelligent backend system.
 
-**Why it's interesting:** Real data from day one. Geospatial queries, time-series storage, anomaly detection, streaming ingestion — every layer of this is a backend systems problem worth solving.
+**Why it's interesting:** Real data from day one. Geospatial queries, anomaly detection, streaming ingestion — every layer of this is a backend systems problem worth solving.
+
+---
+
+## CV Goal
+
+This project exists to demonstrate backend competency to hiring managers for junior roles. Every technology choice should be explainable in 2 sentences in an interview. If a technology adds complexity without adding a good story, it's cut.
+
+---
+
+## Deliberate Simplifications
+
+These are things the original spec included that were cut — not because they're wrong, but because they're overkill for this stage. Documented here so future-me understands the reasoning.
+
+### TimescaleDB → plain PostgreSQL
+**Why cut:** TimescaleDB's hypertables give automatic time-partitioning and compression — genuinely useful at millions of rows/day. For a CV project, you'll never hit that scale. A regular PostgreSQL table with a composite index on `(mmsi, time DESC)` handles all the time-range queries needed here. Adding a second database engine means learning to explain it, configure it, and debug it. Not worth it.
+
+**What we use instead:** Regular `positions` table in PostgreSQL with an index. Time-range queries with `WHERE time BETWEEN ? AND ?` work fine.
+
+### Celery + Celery Beat → asyncio background task
+**Why cut:** Celery is a distributed task queue — it's the right tool when you have multiple worker machines, retry logic, job prioritization, and a team. For a single-machine anomaly detector that runs every 60 seconds, it's a sledgehammer. Celery also requires its own broker config, separate worker process, beat scheduler process — two extra Docker services and a lot of moving parts to explain.
+
+**What we use instead:** A simple `asyncio` periodic loop inside the consumer process. `asyncio.create_task()` schedules the anomaly detection function to run every 60 seconds. Completely honest, completely explainable, and correct for this scale.
+
+### Redis pub/sub → Redis cache only
+**Why cut:** Redis pub/sub for anomaly alerting adds an event bus layer with no consumer on the other end (there's no notification service, no email sender, no frontend). It would be infrastructure with nothing attached to it.
+
+**What we use instead:** Redis as a simple key-value cache for latest vessel positions (`vessel:{mmsi}:latest`). Single responsibility, clear purpose, easy to explain.
+
+### Route deviation detector → cut entirely
+**Why cut:** The spec itself admitted this was hand-wavy ("compute the median historical corridor... a basic bounding corridor is acceptable"). It would produce a lot of code that doesn't cleanly demonstrate any specific skill and is hard to defend in an interview. The three remaining detectors already demonstrate the pattern.
+
+**Detectors kept:** Speed anomaly, dark vessel, port entry/exit. Three is enough to show the pattern. Port entry/exit specifically demonstrates PostGIS `ST_Contains`, which is the geospatial highlight.
 
 ---
 
@@ -14,10 +46,8 @@ A production-grade backend system that ingests live AIS (Automatic Identificatio
 
 - **Language:** Python (3.11+)
 - **Framework:** FastAPI
-- **Primary DB:** PostgreSQL with PostGIS extension (geospatial queries)
-- **Time-series DB:** TimescaleDB (extends PostgreSQL — position history)
-- **Cache / Pub-Sub:** Redis
-- **Task Queue:** Celery (anomaly detection workers)
+- **Database:** PostgreSQL with PostGIS extension
+- **Cache:** Redis (latest position cache only)
 - **AIS Data Source:** aisstream.io (free WebSocket feed, real live data)
 - **Containerization:** Docker + Docker Compose
 - **Testing:** pytest
@@ -48,10 +78,10 @@ harborwatch/
 │   ├── ingestion/
 │   │   ├── consumer.py           # WebSocket consumer — connects to aisstream.io
 │   │   ├── parser.py             # Raw AIS message → normalized Python dataclass
-│   │   └── writer.py             # Batch writer → TimescaleDB + PostgreSQL
+│   │   └── writer.py             # Batch writer → PostgreSQL
 │   ├── models/
 │   │   ├── vessel.py             # Vessel registry model
-│   │   ├── position.py           # Position record model (TimescaleDB hypertable)
+│   │   ├── position.py           # Position record model
 │   │   ├── anomaly.py            # Anomaly record model
 │   │   └── port.py               # Known port boundaries model
 │   ├── api/
@@ -61,14 +91,10 @@ harborwatch/
 │   │   ├── anomalies.py          # /anomalies endpoints
 │   │   └── stream.py             # WebSocket live stream endpoint
 │   ├── detection/
-│   │   ├── engine.py             # Anomaly detection orchestrator
+│   │   ├── engine.py             # Anomaly detection orchestrator + asyncio scheduler
 │   │   ├── speed.py              # Speed anomaly detector
 │   │   ├── dark_vessel.py        # Dark vessel detector (AIS signal loss)
-│   │   ├── port_events.py        # Port entry/exit detector
-│   │   └── route_deviation.py    # Route deviation detector
-│   ├── workers/
-│   │   ├── celery_app.py         # Celery app init
-│   │   └── tasks.py              # Periodic detection tasks
+│   │   └── port_events.py        # Port entry/exit detector
 │   └── utils/
 │       ├── geo.py                # Geospatial helpers (bounding box, distance)
 │       └── time.py               # Timestamp helpers
@@ -84,8 +110,7 @@ harborwatch/
 │       ├── test_vessels.py
 │       └── test_positions.py
 └── scripts/
-    ├── seed_ports.py             # Seeds known port boundaries into DB
-    └── backfill.py               # Utility for replaying historical data
+    └── seed_ports.py             # Seeds known port boundaries into DB
 ```
 
 ---
@@ -99,41 +124,38 @@ aisstream.io (WebSocket)
     → AIS Consumer (src/ingestion/consumer.py)
     → Message Parser / Normalizer (src/ingestion/parser.py)
     → Batch Writer (src/ingestion/writer.py)
-    ├── TimescaleDB  ← position history (hypertable, partitioned by time)
-    └── PostgreSQL + PostGIS  ← vessel registry + port boundaries
+    └── PostgreSQL + PostGIS  ← vessel registry + port boundaries + position history
 
 Redis
     ← latest vessel position cache (key: vessel:{mmsi}:latest)
-    ← pub/sub channel for anomaly alerts
 
-Celery Workers (src/workers/)
-    ← poll TimescaleDB on schedule
-    → run anomaly detectors
-    → write anomaly records to PostgreSQL
-    → publish alerts to Redis pub/sub
+asyncio background task (src/detection/engine.py)
+    ← polls PostgreSQL on schedule (every 60s)
+    → runs anomaly detectors
+    → writes anomaly records to PostgreSQL
 
 FastAPI (src/api/)
     → REST endpoints (vessels, positions, anomalies)
     → WebSocket endpoint (live position stream)
-    ← reads from PostgreSQL + TimescaleDB + Redis cache
+    ← reads from PostgreSQL + Redis cache
 ```
 
 ### Core Concepts
 
 **Vessel** — a ship with a unique MMSI (Maritime Mobile Service Identity). Stored in the vessel registry with name, type, flag, dimensions, and last known position.
 
-**Position Record** — a timestamped lat/lon/speed/heading record for a vessel. Stored in a TimescaleDB hypertable partitioned by time. Never mutated — append only.
+**Position Record** — a timestamped lat/lon/speed/heading record for a vessel. Append-only. Indexed on `(mmsi, time DESC)` for efficient per-vessel time-range queries.
 
-**Anomaly** — a detected event (speed spike, dark vessel, port entry/exit, route deviation). Stored with vessel MMSI, anomaly type, severity, timestamp, and a human-readable description.
+**Anomaly** — a detected event (speed spike, dark vessel, port entry/exit). Stored with vessel MMSI, anomaly type, severity, timestamp, and a human-readable description.
 
 **Port** — a known port boundary stored as a PostGIS polygon. Used for port entry/exit detection.
 
 ### Key Design Decisions
 
-- **TimescaleDB for positions, not plain PostgreSQL.** Position records are pure time-series — TimescaleDB's hypertables give automatic partitioning, efficient time-range queries, and compression. Do not store positions in a regular table.
 - **PostGIS for geospatial.** Bounding box queries, port boundary containment checks, and distance calculations all use PostGIS. Do not implement these in Python — push them to the database.
-- **Redis for latest position cache.** Every incoming position update writes to `vessel:{mmsi}:latest`. The `/vessels` list endpoint reads from Redis, not the DB. Never hit TimescaleDB for "current state" queries.
+- **Redis for latest position cache.** Every incoming position update writes to `vessel:{mmsi}:latest`. The `/vessels` list endpoint reads from Redis, not the DB. Never query PostgreSQL for "what is this vessel's current position" — that's what the cache is for.
 - **Batch writes, not per-message inserts.** The AIS stream is high volume. Buffer incoming messages and batch insert every 500ms. Do not insert one row per message.
+- **asyncio for background detection.** Anomaly detection runs as a periodic asyncio task, not inline in the ingestion path. Keeps ingestion latency predictable.
 
 ---
 
@@ -157,34 +179,11 @@ CREATE TABLE vessels (
     last_position GEOGRAPHY(POINT, 4326)
 );
 
--- Known port boundaries
-CREATE TABLE ports (
-    id          SERIAL PRIMARY KEY,
-    name        VARCHAR(255) NOT NULL,
-    country     VARCHAR(3),
-    locode      VARCHAR(10),        -- UN/LOCODE identifier
-    boundary    GEOGRAPHY(POLYGON, 4326) NOT NULL
-);
-
--- Anomaly records
-CREATE TABLE anomalies (
-    id           SERIAL PRIMARY KEY,
-    mmsi         VARCHAR(9) REFERENCES vessels(mmsi),
-    anomaly_type VARCHAR(50) NOT NULL,  -- 'speed', 'dark', 'port_entry', etc.
-    severity     VARCHAR(10) NOT NULL,  -- 'low', 'medium', 'high'
-    description  TEXT,
-    detected_at  TIMESTAMPTZ DEFAULT NOW(),
-    metadata     JSONB
-);
-```
-
-### TimescaleDB (hypertable)
-
-```sql
--- Position history
+-- Position history (append-only)
 CREATE TABLE positions (
+    id         BIGSERIAL PRIMARY KEY,
     time       TIMESTAMPTZ NOT NULL,
-    mmsi       VARCHAR(9) NOT NULL,
+    mmsi       VARCHAR(9) NOT NULL REFERENCES vessels(mmsi),
     lat        DOUBLE PRECISION NOT NULL,
     lon        DOUBLE PRECISION NOT NULL,
     speed      FLOAT,
@@ -193,9 +192,27 @@ CREATE TABLE positions (
     status     INTEGER,
     location   GEOGRAPHY(POINT, 4326)
 );
-
-SELECT create_hypertable('positions', 'time');
 CREATE INDEX ON positions (mmsi, time DESC);
+
+-- Known port boundaries
+CREATE TABLE ports (
+    id          SERIAL PRIMARY KEY,
+    name        VARCHAR(255) NOT NULL,
+    country     VARCHAR(3),
+    locode      VARCHAR(10),
+    boundary    GEOGRAPHY(POLYGON, 4326) NOT NULL
+);
+
+-- Anomaly records
+CREATE TABLE anomalies (
+    id           SERIAL PRIMARY KEY,
+    mmsi         VARCHAR(9) REFERENCES vessels(mmsi),
+    anomaly_type VARCHAR(50) NOT NULL,  -- 'speed', 'dark', 'port_entry', 'port_exit'
+    severity     VARCHAR(10) NOT NULL,  -- 'low', 'medium', 'high'
+    description  TEXT,
+    detected_at  TIMESTAMPTZ DEFAULT NOW(),
+    metadata     JSONB
+);
 ```
 
 ---
@@ -224,7 +241,7 @@ CREATE INDEX ON positions (mmsi, time DESC);
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/ports` | List known ports |
-| GET | `/ports/{id}/vessels` | Vessels currently within port boundary |
+| GET | `/ports/{id}/vessels` | Vessels currently within port boundary (PostGIS containment query) |
 
 ### Stream
 
@@ -271,7 +288,7 @@ Sign up at aisstream.io for a free API key. Store it in `.env` as `AIS_STREAM_AP
 
 - `PositionReport` — lat, lon, speed, heading, MMSI. Most common, handle first.
 - `ShipStaticData` — vessel name, type, dimensions, flag. Use to populate vessel registry.
-- `StandardSearchAndRescueAircraftReport` — skip for v1
+- `StandardSearchAndRescueAircraftReport` — skip
 
 ### Normalization
 
@@ -281,7 +298,7 @@ All incoming messages must be normalized to internal dataclasses before any proc
 
 ## Anomaly Detection
 
-Each detector lives in its own file and implements a common interface. Detectors are run by Celery workers on a schedule, not inline during ingestion.
+Each detector lives in its own file. `engine.py` orchestrates them and schedules runs via an asyncio periodic task — no Celery, no external broker. Runs every 60 seconds against recent PostgreSQL data.
 
 ### Speed Anomaly
 Vessel reports a speed change greater than 15 knots between two consecutive position reports within 60 seconds. Indicates bad data or a genuine anomaly worth flagging.
@@ -290,10 +307,7 @@ Vessel reports a speed change greater than 15 knots between two consecutive posi
 Vessel has not transmitted a position update in more than 30 minutes but was previously active. This is a real maritime security signal — vessels sometimes disable AIS to avoid tracking.
 
 ### Port Entry / Exit
-Vessel position transitions from outside to inside a known port boundary polygon (or vice versa). Use PostGIS `ST_Contains(port.boundary, vessel.location)`.
-
-### Route Deviation
-For vessels with 10+ position records: compute the median historical corridor for that vessel's typical routes, flag if current position is more than 50km from the expected path. This is v1-simple — a proper implementation would cluster historical routes, but a basic bounding corridor is acceptable for now. Document the limitation.
+Vessel position transitions from outside to inside a known port boundary polygon (or vice versa). Uses PostGIS `ST_Contains(port.boundary, vessel.location)`. Demonstrates pushing geospatial logic into the database where it belongs.
 
 ---
 
@@ -306,8 +320,8 @@ All config via environment variables, loaded through `pydantic-settings` in `src
 DATABASE_URL=postgresql://harborwatch:password@localhost:5432/harborwatch
 REDIS_URL=redis://localhost:6379/0
 AIS_STREAM_API_KEY=your_key_here
-CELERY_BROKER_URL=redis://localhost:6379/1
 BATCH_WRITE_INTERVAL_MS=500
+DETECTION_INTERVAL_SECONDS=60
 DARK_VESSEL_THRESHOLD_MINUTES=30
 SPEED_ANOMALY_THRESHOLD_KNOTS=15
 LOG_LEVEL=INFO
@@ -319,16 +333,14 @@ Never read `os.environ` directly — always go through the settings object.
 
 ## Docker Compose
 
-All services run via Docker Compose locally. The compose file must bring up:
+Four services only:
 
-- `db` — PostgreSQL 16 with PostGIS and TimescaleDB extensions
+- `db` — PostgreSQL 16 with PostGIS extension
 - `redis` — Redis 7
-- `api` — FastAPI app (uvicorn)
+- `api` — FastAPI app (uvicorn), includes the asyncio detection loop
 - `consumer` — AIS WebSocket consumer (separate process)
-- `worker` — Celery worker for anomaly detection
-- `beat` — Celery beat scheduler
 
-Extensions must be initialized on first run via an init SQL script. Do not require manual steps to set up extensions.
+PostGIS must be initialized on first run via an init SQL script. Do not require manual steps.
 
 ---
 
@@ -356,7 +368,6 @@ Each anomaly detector gets a test file with:
 ### Integration tests
 - Consumer connects to aisstream.io and receives at least one message within 10 seconds
 - Batch writer flushes to DB within configured interval
-- Celery task executes without error
 
 ---
 
@@ -365,45 +376,43 @@ Each anomaly detector gets a test file with:
 Build strictly in this order. Do not jump ahead.
 
 ### Phase 1 — Foundation (Weeks 1–2)
-- [x] Docker Compose with PostgreSQL + PostGIS + TimescaleDB + Redis
+- [x] Docker Compose with PostgreSQL + PostGIS + Redis
 - [x] Alembic migrations for all tables
 - [x] `seed_ports.py` script to load major world ports
 - [x] AIS consumer connecting to aisstream.io
 - [x] Message parser with validation
-- [x] Batch writer to TimescaleDB + PostgreSQL
+- [x] Batch writer to PostgreSQL
 - [x] `/health` endpoint
 - [x] Basic logging throughout
 
 **Milestone:** Real ship positions flowing into your database.
 
 ### Phase 2 — Core API (Weeks 3–4)
-- [ ] Redis cache layer for latest positions
-- [ ] `GET /vessels` — list from Redis cache
-- [ ] `GET /vessels/{mmsi}` — detail from PostgreSQL
-- [ ] `GET /vessels/{mmsi}/history` — time-range query from TimescaleDB
-- [ ] `GET /vessels/area` — PostGIS bounding box query
-- [ ] `GET /stats` — ingestion metrics
-- [ ] Response models with Pydantic
+- [x] Redis cache layer for latest positions
+- [x] `GET /vessels` — list from Redis cache
+- [x] `GET /vessels/{mmsi}` — detail from PostgreSQL
+- [x] `GET /vessels/{mmsi}/history` — time-range query from PostgreSQL
+- [x] `GET /vessels/area` — PostGIS bounding box query
+- [x] `GET /stats` — ingestion metrics
+- [x] Response models with Pydantic
 
 **Milestone:** Queryable API over live maritime data.
 
 ### Phase 3 — Intelligence Layer (Weeks 5–7)
-- [ ] Celery app + beat scheduler
-- [ ] Speed anomaly detector + tests
-- [ ] Dark vessel detector + tests
-- [ ] Port entry/exit detector + tests
-- [ ] Route deviation detector + tests (basic corridor approach)
-- [ ] `GET /anomalies` endpoint
-- [ ] Anomaly publishing to Redis pub/sub
+- [x] asyncio detection loop in engine.py
+- [x] Speed anomaly detector + tests
+- [x] Dark vessel detector + tests
+- [x] Port entry/exit detector + tests
+- [x] `GET /anomalies` endpoint
+- [x] `GET /vessels/{mmsi}/anomalies` endpoint
 
 **Milestone:** System detecting real anomalies on live data.
 
 ### Phase 4 — Streaming + Polish (Weeks 8–10)
-- [ ] WebSocket live stream endpoint
-- [ ] Rate limiting on API endpoints
-- [ ] Proper error handling throughout (no bare excepts)
-- [ ] Full test coverage across all detectors and API routes
-- [ ] `GET /ports/{id}/vessels` PostGIS containment query
+- [x] WebSocket live stream endpoint
+- [x] Proper error handling throughout (no bare excepts)
+- [x] Full test coverage across all detectors and API routes
+- [x] `GET /ports/{id}/vessels` PostGIS containment query
 - [ ] README with architecture diagram
 - [ ] Performance: confirm API responses < 200ms under normal load
 
@@ -414,13 +423,12 @@ Build strictly in this order. Do not jump ahead.
 - Do not implement a frontend — this is a backend project, no React, no HTML templates
 - Do not use SQLAlchemy ORM for PostGIS queries — write SQL directly
 - Do not insert one row per AIS message — always batch writes
-- Do not read latest vessel positions from TimescaleDB — use Redis cache
+- Do not read latest vessel positions from PostgreSQL — use Redis cache
 - Do not store the AIS API key anywhere except `.env`
-- Do not implement route deviation with a full ML clustering approach for v1 — a simple corridor is fine, document the limitation
-- Do not use `asyncio.sleep()` loops as a substitute for Celery beat scheduling
 - Do not skip validation on incoming AIS messages — bad data will crash downstream logic
-- Do not run anomaly detection inline in the ingestion path — it must be async via workers
+- Do not run anomaly detection inline in the ingestion path — it must run in the asyncio background task
 - Do not expose raw database errors to API responses
+- Do not add TimescaleDB, Celery, or Redis pub/sub — these were deliberately cut, see Deliberate Simplifications section
 
 ---
 
@@ -430,12 +438,12 @@ Build strictly in this order. Do not jump ahead.
 - [ ] Vessel registry populated from ShipStaticData messages
 - [ ] Position history queryable by MMSI and time range
 - [ ] Bounding box query returning vessels via PostGIS
-- [ ] All 4 anomaly detectors implemented and tested
+- [ ] All 3 anomaly detectors implemented and tested
 - [ ] Anomalies queryable via REST API
 - [ ] Redis cache serving latest position list endpoint
 - [ ] WebSocket live stream endpoint working
 - [ ] `/health` and `/stats` endpoints
-- [ ] All Celery tasks running on schedule
+- [ ] asyncio detection loop running on schedule
 - [ ] Full Docker Compose setup — one command to run everything
 - [ ] Test coverage on all detectors and API routes
 - [ ] README with architecture diagram and setup instructions
